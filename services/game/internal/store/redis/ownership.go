@@ -2,7 +2,6 @@ package redisstore
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -51,19 +50,6 @@ if redis.call('HGET', KEYS[1], 'lease_id') ~= ARGV[1] or redis.call('HGET', KEYS
   return 0
 end
 return redis.call('DEL', KEYS[1])
-`)
-
-var updateOwnedGame = redis.NewScript(`
-if redis.call('HGET', KEYS[1], 'lease_id') ~= ARGV[1] or redis.call('HGET', KEYS[1], 'fence') ~= ARGV[2] then
-  return -1
-end
-if redis.call('EXISTS', KEYS[2]) == 0 then
-  return 0
-end
-redis.call('SET', KEYS[2], ARGV[3], 'PX', ARGV[4])
-redis.call('SET', KEYS[3], ARGV[5], 'PX', ARGV[4])
-redis.call('PEXPIRE', KEYS[4], ARGV[4])
-return 1
 `)
 
 func (s *Store) AcquireRoom(ctx context.Context, gameID string, candidate application.RoomOwner, leaseTTL, metadataTTL time.Duration) (application.RoomLease, bool, error) {
@@ -142,27 +128,7 @@ func (s *Store) ReleaseRoom(ctx context.Context, lease application.RoomLease) er
 }
 
 func (s *Store) UpdateOwned(ctx context.Context, value game.Game, ttl time.Duration, lease application.RoomLease) error {
-	payload, err := json.Marshal(value)
-	if err != nil {
-		return fmt.Errorf("marshal game: %w", err)
-	}
-	result, err := updateOwnedGame.Run(ctx, s.client,
-		[]string{ownerKey(value.ID), gameKey(value.ID), codeKey(value.Code), fenceKey(value.ID)},
-		lease.Owner.LeaseID, strconv.FormatUint(lease.Owner.Fence, 10), payload,
-		strconv.FormatInt(ttl.Milliseconds(), 10), value.ID,
-	).Int()
-	if err != nil {
-		s.observeRedisError(ctx, "update_owned", err, "game_id", value.ID)
-		return err
-	}
-	switch result {
-	case -1:
-		return application.ErrLeaseLost
-	case 0:
-		return game.ErrGameNotFound
-	default:
-		return nil
-	}
+	return s.update(ctx, value, ttl, &lease)
 }
 
 func decodeOwnerResult(result []any) (application.RoomOwner, time.Duration, error) {

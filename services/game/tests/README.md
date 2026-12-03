@@ -36,6 +36,16 @@ Runner использует отдельный Compose project и по заве�
 ./scripts/ws-load.sh -rooms 10 -players-per-room 25 -duration 30s -command-rate 500
 ```
 
+Чтобы измерить подтверждение **нового ответа**, запустите одновременную отправку
+по одному ответу от каждого игрока. Измеряется интервал от начала записи
+WebSocket до получения `command_accepted` с тем же `request_id` и `duplicate=false`.
+Сценарий завершается после всех подтверждений или с ошибкой. Параметры
+`-duration` и `-command-rate` применяются только к сценарию повторов (`replay`).
+
+```sh
+./scripts/ws-load.sh -scenario first-answers -rooms 8 -players-per-room 25
+```
+
 Или против уже запущенного окружения (если `token`, `quiz-id` и `answer-id` не
 переданы, tool сам создаёт тестового автора и один вопрос на 120 секунд):
 
@@ -46,7 +56,7 @@ go run ./services/game/cmd/ws-load \
   -rooms 10 -players-per-room 25 -duration 30s -command-rate 500
 ```
 
-После начального успешного ответа каждый virtual player повторяет тот же
+В режиме `replay` после начального успешного ответа каждый virtual player повторяет тот же
 `request_id`. Это остаётся валидной идемпотентной командой во всех фазах и даёт
 стабильную нагрузку на WebSocket/actor path без искусственного потока
 `already_answered`. Интенсивность `command-rate` — общая для всех игроков.

@@ -55,13 +55,13 @@ func (r *repositoryStub) GetByID(_ context.Context, id string) (game.Game, error
 	return r.value, nil
 }
 
-func (r *repositoryStub) GetByCode(_ context.Context, code string) (game.Game, error) {
+func (r *repositoryStub) GameIDByCode(_ context.Context, code string) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.value.Code != code {
-		return game.Game{}, game.ErrGameNotFound
+		return "", game.ErrGameNotFound
 	}
-	return r.value, nil
+	return r.value.ID, nil
 }
 
 type serverMessage struct {

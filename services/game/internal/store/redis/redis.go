@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/kungrem23/quizgo/services/game/internal/application"
 	game "github.com/kungrem23/quizgo/services/game/internal/domain"
 	"github.com/kungrem23/quizgo/services/game/internal/observability"
 	"github.com/redis/go-redis/v9"
@@ -32,19 +33,46 @@ var saveGame = redis.NewScript(`
 if redis.call('EXISTS', KEYS[2]) == 1 then
   return 0
 end
-redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+redis.call('HSET', KEYS[1], 'state', ARGV[1], 'quiz', ARGV[4])
+redis.call('PEXPIRE', KEYS[1], ARGV[2])
 redis.call('SET', KEYS[2], ARGV[3], 'PX', ARGV[2])
 return 1
 `)
 
+var readGame = redis.NewScript(`
+local kind = redis.call('TYPE', KEYS[1]).ok
+if kind == 'none' then return nil end
+if kind == 'string' then return {redis.call('GET', KEYS[1])} end
+return redis.call('HMGET', KEYS[1], 'state', 'quiz')
+`)
+
 var updateGame = redis.NewScript(`
-if redis.call('EXISTS', KEYS[1]) == 0 then
-  return 0
+if KEYS[3] and (redis.call('HGET', KEYS[3], 'lease_id') ~= ARGV[4] or redis.call('HGET', KEYS[3], 'fence') ~= ARGV[5]) then
+  return -1
 end
-redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+local kind = redis.call('TYPE', KEYS[1]).ok
+if kind == 'none' then return 0 end
+if kind == 'string' then
+  -- Only legacy rooms need the immutable quiz sent again. On retry we
+  -- recheck the lease and replace the old JSON atomically.
+  if not ARGV[6] then return -2 end
+  redis.call('DEL', KEYS[1])
+  redis.call('HSET', KEYS[1], 'quiz', ARGV[6])
+end
+redis.call('HSET', KEYS[1], 'state', ARGV[1])
+redis.call('PEXPIRE', KEYS[1], ARGV[2])
 redis.call('SET', KEYS[2], ARGV[3], 'PX', ARGV[2])
+if KEYS[4] then redis.call('PEXPIRE', KEYS[4], ARGV[2]) end
 return 1
 `)
+
+// Shadow the domain object's quiz field to encode only the mutable state.
+func marshalState(value game.Game) ([]byte, error) {
+	return json.Marshal(struct {
+		*game.Game
+		Quiz json.RawMessage `json:"quiz,omitempty"`
+	}{Game: &value})
+}
 
 func New(config Config) *Store {
 	return &Store{
@@ -72,12 +100,19 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) Save(ctx context.Context, value game.Game, ttl time.Duration) error {
-	payload, err := json.Marshal(value)
+	if ttl.Milliseconds() <= 0 {
+		return errors.New("game TTL must be at least one millisecond")
+	}
+	payload, err := marshalState(value)
 	if err != nil {
 		return fmt.Errorf("marshal game: %w", err)
 	}
+	quiz, err := json.Marshal(value.Quiz)
+	if err != nil {
+		return fmt.Errorf("marshal quiz: %w", err)
+	}
 	result, err := saveGame.Run(ctx, s.client,
-		[]string{gameKey(value.ID), codeKey(value.Code)}, payload, strconv.FormatInt(ttl.Milliseconds(), 10), value.ID,
+		[]string{gameKey(value.ID), codeKey(value.Code)}, payload, strconv.FormatInt(ttl.Milliseconds(), 10), value.ID, quiz,
 	).Int()
 	if err != nil {
 		s.observeRedisError(ctx, "save", err, "game_id", value.ID)
@@ -90,25 +125,49 @@ func (s *Store) Save(ctx context.Context, value game.Game, ttl time.Duration) er
 }
 
 func (s *Store) Update(ctx context.Context, value game.Game, ttl time.Duration) error {
-	payload, err := json.Marshal(value)
+	return s.update(ctx, value, ttl, nil)
+}
+
+func (s *Store) update(ctx context.Context, value game.Game, ttl time.Duration, lease *application.RoomLease) error {
+	if ttl.Milliseconds() <= 0 {
+		return errors.New("game TTL must be at least one millisecond")
+	}
+	state, err := marshalState(value)
 	if err != nil {
 		return fmt.Errorf("marshal game: %w", err)
 	}
-	result, err := updateGame.Run(ctx, s.client,
-		[]string{gameKey(value.ID), codeKey(value.Code)}, payload, strconv.FormatInt(ttl.Milliseconds(), 10), value.ID,
-	).Int()
+	keys := []string{gameKey(value.ID), codeKey(value.Code)}
+	args := []any{state, ttl.Milliseconds(), value.ID, "", ""}
+	operation := "update"
+	if lease != nil {
+		keys = append(keys, ownerKey(value.ID), fenceKey(value.ID))
+		args[3], args[4] = lease.Owner.LeaseID, strconv.FormatUint(lease.Owner.Fence, 10)
+		operation = "update_owned"
+	}
+	result, err := updateGame.Run(ctx, s.client, keys, args...).Int()
+	if err == nil && result == -2 {
+		quiz, marshalErr := json.Marshal(value.Quiz)
+		if marshalErr != nil {
+			return fmt.Errorf("marshal quiz: %w", marshalErr)
+		}
+		result, err = updateGame.Run(ctx, s.client, keys, append(args, quiz)...).Int()
+	}
 	if err != nil {
-		s.observeRedisError(ctx, "update", err, "game_id", value.ID)
+		s.observeRedisError(ctx, operation, err, "game_id", value.ID)
 		return err
 	}
-	if result == 0 {
+	switch result {
+	case -1:
+		return application.ErrLeaseLost
+	case 0:
 		return game.ErrGameNotFound
+	default:
+		return nil
 	}
-	return nil
 }
 
 func (s *Store) GetByID(ctx context.Context, id string) (game.Game, error) {
-	payload, err := s.client.Get(ctx, gameKey(id)).Bytes()
+	parts, err := readGame.Run(ctx, s.client, []string{gameKey(id)}).StringSlice()
 	if err != nil {
 		if errors.Is(err, redis.Nil) {
 			return game.Game{}, game.ErrGameNotFound
@@ -117,23 +176,23 @@ func (s *Store) GetByID(ctx context.Context, id string) (game.Game, error) {
 		return game.Game{}, err
 	}
 	var result game.Game
-	if err := json.Unmarshal(payload, &result); err != nil {
+	if err = json.Unmarshal([]byte(parts[0]), &result); err == nil && len(parts) == 2 {
+		err = json.Unmarshal([]byte(parts[1]), &result.Quiz)
+	}
+	if err != nil {
 		s.observeRedisResultError(ctx, "get_by_id", err, "game_id", id)
 		return game.Game{}, fmt.Errorf("decode game: %w", err)
 	}
 	return result, nil
 }
 
-func (s *Store) GetByCode(ctx context.Context, code string) (game.Game, error) {
+func (s *Store) GameIDByCode(ctx context.Context, code string) (string, error) {
 	id, err := s.client.Get(ctx, codeKey(code)).Result()
-	if err != nil {
-		if errors.Is(err, redis.Nil) {
-			return game.Game{}, game.ErrGameNotFound
-		}
-		s.observeRedisError(ctx, "get_by_code", err)
-		return game.Game{}, err
+	if errors.Is(err, redis.Nil) {
+		return "", game.ErrGameNotFound
 	}
-	return s.GetByID(ctx, id)
+	s.observeRedisError(ctx, "get_by_code", err)
+	return id, err
 }
 
 func (s *Store) observeRedisError(ctx context.Context, operation string, err error, attributes ...any) {

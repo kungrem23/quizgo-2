@@ -23,6 +23,7 @@ import (
 )
 
 type config struct {
+	scenario       string
 	httpURL        string
 	wsURL          string
 	authorization  string
@@ -69,6 +70,7 @@ func main() {
 
 func parseFlags() config {
 	var value config
+	flag.StringVar(&value.scenario, "scenario", "replay", "replay or first-answers (one simultaneous answer per player)")
 	flag.StringVar(&value.httpURL, "http-url", "http://127.0.0.1:3000", "HTTP base URL used to provision quizzes and games")
 	flag.StringVar(&value.wsURL, "ws-url", "ws://127.0.0.1:8081/ws", "game WebSocket URL")
 	flag.StringVar(&value.authorization, "token", "", "author Authorization value; omit with quiz-id to auto-provision")
@@ -83,10 +85,20 @@ func parseFlags() config {
 }
 
 func run(configuration config) error {
-	if configuration.rooms < 1 || configuration.playersPerRoom < 1 || configuration.duration <= 0 || configuration.commandRate <= 0 {
-		return errors.New("rooms, players-per-room, duration and command-rate must be positive")
+	if configuration.scenario != "replay" && configuration.scenario != "first-answers" {
+		return fmt.Errorf("unknown scenario %q", configuration.scenario)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), configuration.duration+2*time.Minute)
+	if configuration.rooms < 1 || configuration.playersPerRoom < 1 {
+		return errors.New("rooms and players-per-room must be positive")
+	}
+	timeout := 2 * time.Minute
+	if configuration.scenario == "replay" {
+		if configuration.duration <= 0 || configuration.commandRate <= 0 {
+			return errors.New("duration and command-rate must be positive")
+		}
+		timeout += configuration.duration
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	api := systemtest.Client{BaseURL: configuration.httpURL, HTTP: &http.Client{Timeout: 10 * time.Second}}
 	if configuration.authorization == "" && configuration.quizID == 0 && configuration.answerID == 0 {
@@ -112,6 +124,12 @@ func run(configuration config) error {
 		return err
 	}
 	defer closeConnections(allConnections)
+	if configuration.scenario == "first-answers" {
+		setupDuration := time.Since(setupStarted)
+		elapsed, err := firstAnswers(ctx, clients, configuration.answerID, measured)
+		printResults(configuration, setupDuration, elapsed, measured)
+		return err
+	}
 	setupDuration := time.Since(setupStarted)
 
 	readCtx, stopReaders := context.WithCancel(context.Background())
@@ -168,7 +186,11 @@ func setupRooms(ctx context.Context, api systemtest.Client, configuration config
 	results := make(chan result, len(games))
 	for roomIndex, game := range games {
 		go func() {
-			clients, connections, err := setupRoom(ctx, configuration.wsURL, game, roomIndex, configuration.playersPerRoom, configuration.answerID, measured)
+			clients, connections, err := setupRoom(ctx, configuration.wsURL, game, roomIndex, configuration.playersPerRoom, measured)
+			if err == nil && configuration.scenario == "replay" {
+				// Warm up each room as soon as its question opens, before measuring retries.
+				_, err = firstAnswers(ctx, clients, configuration.answerID, &measurements{commandErrors: make(map[string]int64)})
+			}
 			results <- result{clients: clients, connections: connections, err: err}
 		}()
 	}
@@ -189,7 +211,7 @@ func setupRooms(ctx context.Context, api systemtest.Client, configuration config
 	return clients, connections, nil
 }
 
-func setupRoom(ctx context.Context, wsURL string, game systemtest.Game, roomIndex, playerCount int, answerID int64, measured *measurements) ([]*loadConnection, []*websocket.Conn, error) {
+func setupRoom(ctx context.Context, wsURL string, game systemtest.Game, roomIndex, playerCount int, measured *measurements) ([]*loadConnection, []*websocket.Conn, error) {
 	host, err := connect(ctx, withQuery(wsURL, "game_id", game.ID))
 	if err != nil {
 		return nil, nil, err
@@ -226,16 +248,23 @@ func setupRoom(ctx context.Context, wsURL string, game systemtest.Game, roomInde
 		}(playerIndex)
 	}
 	players := make([]*websocket.Conn, 0, playerCount)
+	var joinErr error
 	for index := 0; index < playerCount; index++ {
 		player := <-joined
 		if player.connection != nil {
 			connections = append(connections, player.connection)
 		}
 		if player.err != nil {
-			return nil, connections, player.err
+			if joinErr == nil {
+				joinErr = player.err
+			}
+			continue
 		}
 		players = append(players, player.connection)
 		measured.connections.Add(1)
+	}
+	if joinErr != nil {
+		return nil, connections, joinErr
 	}
 	if err := write(ctx, host, "start", "load-start", nil); err != nil {
 		return nil, connections, err
@@ -248,26 +277,64 @@ func setupRoom(ctx context.Context, wsURL string, game systemtest.Game, roomInde
 	}
 
 	clients := make([]*loadConnection, len(players))
-	answers := make(chan error, len(players))
-	for index, connection := range players {
-		go func(index int, connection *websocket.Conn) {
-			requestID := "load-answer"
-			err := write(ctx, connection, "answer", requestID, map[string]int64{"answer_id": answerID})
-			if err == nil {
-				_, err = waitFor(ctx, connection, "command_accepted")
-			}
-			if err == nil {
-				clients[index] = &loadConnection{connection: connection, requestID: requestID}
-			}
-			answers <- err
-		}(index, connection)
-	}
-	for range players {
-		if err := <-answers; err != nil {
+	for i, connection := range players {
+		if _, err := waitFor(ctx, connection, "question_opened"); err != nil {
 			return nil, connections, err
 		}
+		clients[i] = &loadConnection{connection: connection, requestID: "load-answer"}
 	}
 	return clients, connections, nil
+}
+
+func firstAnswers(ctx context.Context, clients []*loadConnection, answerID int64, measured *measurements) (time.Duration, error) {
+	start := make(chan struct{})
+	results := make(chan error, len(clients))
+	for _, client := range clients {
+		go func() {
+			<-start
+			results <- client.firstAnswer(ctx, answerID, measured)
+		}()
+	}
+	began := time.Now()
+	close(start)
+	var firstErr error
+	for range clients {
+		if err := <-results; firstErr == nil && err != nil {
+			firstErr = err
+		}
+	}
+	return time.Since(began), firstErr
+}
+
+func (c *loadConnection) firstAnswer(ctx context.Context, answerID int64, measured *measurements) error {
+	began := time.Now()
+	if err := write(ctx, c.connection, "answer", c.requestID, map[string]int64{"answer_id": answerID}); err != nil {
+		measured.sendErrors.Add(1)
+		return err
+	}
+	measured.commandsSent.Add(1)
+	ack, err := waitFor(ctx, c.connection, "command_accepted")
+	elapsed := time.Since(began)
+	if err != nil {
+		if ack.Type == "error" {
+			measured.recordCommandError(ack.Payload)
+		} else {
+			measured.readErrors.Add(1)
+		}
+		return err
+	}
+	var payload struct {
+		Duplicate *bool `json:"duplicate"`
+	}
+	if err := json.Unmarshal(ack.Payload, &payload); err != nil {
+		return err
+	}
+	if ack.RequestID != c.requestID || payload.Duplicate == nil || *payload.Duplicate {
+		return errors.New("expected acknowledgement of a new answer")
+	}
+	measured.commandAcks.Add(1)
+	measured.recordLatency(elapsed)
+	return nil
 }
 
 func (c *loadConnection) send(ctx context.Context, answerID int64, measured *measurements) {
@@ -310,17 +377,21 @@ func (c *loadConnection) read(ctx context.Context, measured *measurements) {
 			measured.commandAcks.Add(1)
 			continue
 		}
-		var payload struct {
-			Code string `json:"code"`
-		}
-		_ = json.Unmarshal(message.Payload, &payload)
-		if payload.Code == "" {
-			payload.Code = "unknown"
-		}
-		measured.commandErrorMu.Lock()
-		measured.commandErrors[payload.Code]++
-		measured.commandErrorMu.Unlock()
+		measured.recordCommandError(message.Payload)
 	}
+}
+
+func (m *measurements) recordCommandError(raw json.RawMessage) {
+	var payload struct {
+		Code string `json:"code"`
+	}
+	_ = json.Unmarshal(raw, &payload)
+	if payload.Code == "" {
+		payload.Code = "unknown"
+	}
+	m.commandErrorMu.Lock()
+	m.commandErrors[payload.Code]++
+	m.commandErrorMu.Unlock()
 }
 
 func (m *measurements) recordLatency(value time.Duration) {
@@ -335,8 +406,12 @@ func printResults(configuration config, setupDuration, elapsed time.Duration, me
 	measured.latencyMu.Unlock()
 	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
 	fmt.Printf("WS load test complete\n")
-	fmt.Printf("rooms=%d players_per_room=%d connections=%d setup=%s duration=%s target_command_rate=%.1f/s\n",
-		configuration.rooms, configuration.playersPerRoom, measured.connections.Load(), setupDuration.Round(time.Millisecond), elapsed.Round(time.Millisecond), configuration.commandRate)
+	fmt.Printf("scenario=%s rooms=%d players_per_room=%d connections=%d setup=%s duration=%s", configuration.scenario,
+		configuration.rooms, configuration.playersPerRoom, measured.connections.Load(), setupDuration.Round(time.Millisecond), elapsed.Round(time.Millisecond))
+	if configuration.scenario == "replay" {
+		fmt.Printf(" target_command_rate=%.1f/s", configuration.commandRate)
+	}
+	fmt.Println()
 	measured.commandErrorMu.Lock()
 	commandErrorTotal := int64(0)
 	for _, count := range measured.commandErrors {
@@ -402,7 +477,7 @@ func waitFor(ctx context.Context, connection *websocket.Conn, messageType string
 			return wireMessage{}, fmt.Errorf("wait for %s: %w", messageType, err)
 		}
 		if message.Type == "error" {
-			return wireMessage{}, fmt.Errorf("server error while waiting for %s: %s", messageType, message.Payload)
+			return message, fmt.Errorf("server error while waiting for %s: %s", messageType, message.Payload)
 		}
 		if message.Type == messageType {
 			return message, nil

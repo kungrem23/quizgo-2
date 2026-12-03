@@ -21,7 +21,7 @@ type GameRepository interface {
 	Save(context.Context, game.Game, time.Duration) error
 	Update(context.Context, game.Game, time.Duration) error
 	GetByID(context.Context, string) (game.Game, error)
-	GetByCode(context.Context, string) (game.Game, error)
+	GameIDByCode(context.Context, string) (string, error)
 }
 
 type Service struct {

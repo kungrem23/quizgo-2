@@ -156,11 +156,11 @@ func (h *Hub) Join(ctx context.Context, code, nickname string) (JoinedPlayer, er
 	if code == "" {
 		return JoinedPlayer{}, game.ErrGameNotFound
 	}
-	value, err := h.repository.GetByCode(ctx, code)
+	gameID, err := h.repository.GameIDByCode(ctx, code)
 	if err != nil {
 		return JoinedPlayer{}, err
 	}
-	room, err := h.roomForID(ctx, value.ID)
+	room, err := h.roomForID(ctx, gameID)
 	if err != nil {
 		return JoinedPlayer{}, err
 	}
@@ -293,11 +293,11 @@ func (h *Hub) RouteByID(ctx context.Context, gameID string) (RoomRoute, error) {
 
 func (h *Hub) RouteByCode(ctx context.Context, code string) (RoomRoute, error) {
 	code = strings.ToUpper(strings.TrimSpace(code))
-	value, err := h.repository.GetByCode(ctx, code)
+	gameID, err := h.repository.GameIDByCode(ctx, code)
 	if err != nil {
 		return RoomRoute{}, err
 	}
-	return h.RouteByID(ctx, value.ID)
+	return h.RouteByID(ctx, gameID)
 }
 
 func (h *Hub) roomForID(ctx context.Context, gameID string) (*room, error) {

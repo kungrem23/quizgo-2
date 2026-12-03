@@ -49,13 +49,13 @@ func (r *repositoryStub) GetByID(_ context.Context, id string) (game.Game, error
 	return r.saved, nil
 }
 
-func (r *repositoryStub) GetByCode(_ context.Context, code string) (game.Game, error) {
+func (r *repositoryStub) GameIDByCode(_ context.Context, code string) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.saved.Code != code {
-		return game.Game{}, game.ErrGameNotFound
+		return "", game.ErrGameNotFound
 	}
-	return r.saved, nil
+	return r.saved.ID, nil
 }
 
 func (r *repositoryStub) updateCount() int {
