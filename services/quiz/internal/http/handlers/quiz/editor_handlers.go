@@ -19,6 +19,7 @@ import (
 )
 
 type editorService interface {
+	RenameQuiz(context.Context, int, int, quiz.RenameQuizInput) (quiz.QuizContent, error)
 	GetUser(context.Context, int) (quiz.User, error)
 	GetQuizContent(context.Context, int) (quiz.QuizContent, error)
 	ListQuizSummaries(context.Context, int) ([]quiz.QuizSummary, error)
@@ -205,6 +206,38 @@ func (h *EditorHandler) SaveContent(w http.ResponseWriter, r *http.Request) {
 	}
 	userID, _ := middleware.UserIDFromContext(r.Context())
 	result, err := h.service.SaveQuizContent(r.Context(), id, userID, v)
+	if err != nil {
+		editorError(w, err)
+		return
+	}
+	respond.WriteJSON(w, 200, result)
+}
+
+// RenameQuiz changes the title and returns the complete author view.
+// @Summary Переименовать квиз
+// @Tags quizzes
+// @Accept json
+// @Produce json
+// @Security BearerAuth
+// @Param id path int true "ID квиза"
+// @Param request body quiz.RenameQuizInput true "Название (1–50 символов) и текущая ревизия"
+// @Success 200 {object} quiz.QuizContent
+// @Failure 400,401,403,404,409,503 {object} respond.ErrorResponse
+// @Router /quizzes/{id}/title [patch]
+func (h *EditorHandler) RenameQuiz(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	id, ok := editorID(w, r)
+	if !ok {
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var v quiz.RenameQuizInput
+	if err := decodeJSON(r, &v); err != nil {
+		respond.WriteJSON(w, 400, respond.ErrorResponse{Error: "bad request"})
+		return
+	}
+	userID, _ := middleware.UserIDFromContext(r.Context())
+	result, err := h.service.RenameQuiz(r.Context(), id, userID, v)
 	if err != nil {
 		editorError(w, err)
 		return

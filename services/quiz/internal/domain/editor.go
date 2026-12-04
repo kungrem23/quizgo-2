@@ -75,6 +75,19 @@ func (v QuizContent) ValidatePlayable() error {
 	return nil
 }
 
+type RenameQuizInput struct {
+	Title    string `json:"title"`
+	Revision int64  `json:"revision"`
+}
+
+func (s *Service) RenameQuiz(ctx context.Context, id, userID int, input RenameQuizInput) (QuizContent, error) {
+	input.Title = strings.TrimSpace(input.Title)
+	if input.Revision < 1 || input.Title == "" || utf8.RuneCountInString(input.Title) > 50 {
+		return QuizContent{}, ErrContentInvalid
+	}
+	return s.repo.RenameQuiz(ctx, id, userID, input, s.resolveImages)
+}
+
 // Array order is the persisted order; zero IDs represent new items.
 type SaveQuizContent struct {
 	Title      string            `json:"title"`

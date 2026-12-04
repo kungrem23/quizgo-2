@@ -73,6 +73,13 @@ definitions:
     x-enum-varnames:
     - QuizPrivate
     - QuizPublic
+  quiz.RenameQuizInput:
+    properties:
+      revision:
+        type: integer
+      title:
+        type: string
+    type: object
   quiz.SaveQuizContent:
     properties:
       questions:
@@ -944,6 +951,58 @@ paths:
       security:
       - BearerAuth: []
       summary: Сохранить квиз целиком
+      tags:
+      - quizzes
+  /quizzes/{id}/title:
+    patch:
+      consumes:
+      - application/json
+      parameters:
+      - description: ID квиза
+        in: path
+        name: id
+        required: true
+        type: integer
+      - description: Название (1–50 символов) и текущая ревизия
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/quiz.RenameQuizInput'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/quiz.QuizContent'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/respond.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/respond.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/respond.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/respond.ErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/respond.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/respond.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Переименовать квиз
       tags:
       - quizzes
   /users/{id}:

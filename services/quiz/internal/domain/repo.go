@@ -8,6 +8,7 @@ import (
 type Repository interface {
 	GetQuizContent(context.Context, int) (QuizContent, error)
 	ListQuizSummaries(context.Context, int) ([]QuizSummary, error)
+	RenameQuiz(context.Context, int, int, RenameQuizInput, func(context.Context, []ContentQuestion) error) (QuizContent, error)
 	SaveQuizContent(context.Context, int, int, SaveQuizContent) (QuizContent, error)
 	DeleteQuizAsAuthor(context.Context, int, int) error
 	CreateImageRecord(context.Context, string, int) error

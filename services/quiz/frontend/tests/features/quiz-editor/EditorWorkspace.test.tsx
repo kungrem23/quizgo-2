@@ -81,6 +81,26 @@ describe('editor workflow', () => {
       (screen.getByLabelText('Ваш вопрос', { exact: false }) as HTMLTextAreaElement).value,
     ).toBe('Сохранённый локально вопрос');
   });
+  it('renames a quiz from a restored title-only draft using its revision', async () => {
+    const user = userEvent.setup();
+    mount();
+    await user.type(screen.getByLabelText('Название квиза'), ' 2');
+    cleanup();
+    mount();
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ ...fixture(), title: 'География 2', revision: 2 }), {
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    await user.click(screen.getByRole('button', { name: 'Сохранить' }));
+    await screen.findByText('Все изменения сохранены');
+    const [url, options] = fetchMock.mock.calls[0];
+    expect(String(url)).toMatch(/\/api\/quizzes\/1\/title$/);
+    expect(options?.method).toBe('PATCH');
+    expect(JSON.parse(String(options?.body))).toEqual({ title: 'География 2', revision: 1 });
+    expect(sessionStorage.getItem('quizgo:draft:42:1')).toBeNull();
+  });
   it('saves edited content and correct answer, then clears the local draft', async () => {
     const user = userEvent.setup();
     const data = fixture();
@@ -93,10 +113,13 @@ describe('editor workflow', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
     mount();
+    await user.type(screen.getByLabelText('Название квиза'), ' 2');
     await user.click(screen.getByRole('radio', { name: 'Ответ 2 — правильный' }));
     await user.click(screen.getByRole('button', { name: 'Сохранить' }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
     const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    expect(fetchMock.mock.calls[0][1]?.method).toBe('PUT');
+    expect(body.title).toBe('География 2');
     expect(body.questions[0].answers[1].is_correct).toBe(true);
     expect(body.questions[0].answers[0].is_correct).toBe(false);
     expect(body.questions[0].id).toBe(1);
@@ -109,6 +132,26 @@ describe('editor workflow', () => {
   it('keeps the draft on a network failure', async () => {
     const user = userEvent.setup();
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('offline')));
+    mount();
+    await user.type(screen.getByLabelText('Название квиза'), ' 2');
+    await user.click(screen.getByRole('button', { name: 'Сохранить' }));
+    await screen.findByRole('alert');
+    expect(sessionStorage.getItem('quizgo:draft:42:1')).toContain('География 2');
+    expect((screen.getByLabelText('Название квиза') as HTMLInputElement).value).toBe('География 2');
+  });
+  it('keeps a renamed title in the draft after a revision conflict', async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValue(
+          new Response(JSON.stringify({ error: 'quiz has changed' }), {
+            status: 409,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        ),
+    );
     mount();
     await user.type(screen.getByLabelText('Название квиза'), ' 2');
     await user.click(screen.getByRole('button', { name: 'Сохранить' }));

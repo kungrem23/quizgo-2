@@ -60,6 +60,8 @@ Swagger охватывает зарегистрированные CRUD-марш�
 
 ## API редактора
 
+- `PATCH /api/quizzes/{id}/title` принимает `title` и `revision`. Автор получает полный
+  `QuizContent` с обновлённым названием и ревизией. При конфликте версий сервер возвращает `409`.
 - `POST /api/quizzes` возвращает созданный `QuizResponse` с ID и заголовок
   `Location`. `visibility` принимает `private` (по умолчанию) или `public`.
 - `GET /api/me`: проверенный текущий пользователь.

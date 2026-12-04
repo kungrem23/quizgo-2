@@ -116,18 +116,48 @@ func expectOne(result sql.Result, err error) error {
 	return nil
 }
 
+func lockQuizRevision(ctx context.Context, tx *sql.Tx, id, userID int, expected int64) error {
+	revision, err := lockQuiz(ctx, tx, id, userID)
+	if err != nil {
+		return err
+	}
+	if revision != expected {
+		return ErrContentConflict
+	}
+	return nil
+}
+
+func (r *PostgresRepository) RenameQuiz(ctx context.Context, id, userID int, input RenameQuizInput, resolveImages func(context.Context, []ContentQuestion) error) (QuizContent, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return QuizContent{}, err
+	}
+	defer tx.Rollback()
+	if err := lockQuizRevision(ctx, tx, id, userID, input.Revision); err != nil {
+		return QuizContent{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE quizzes SET title=$1, updated_at=clock_timestamp(), revision=revision+1 WHERE id=$2`, input.Title, id); err != nil {
+		return QuizContent{}, err
+	}
+	content, err := readContent(ctx, tx, id)
+	if err != nil {
+		return QuizContent{}, err
+	}
+	// A signing failure must leave the title and revision available for retry.
+	if err := resolveImages(ctx, content.Questions); err != nil {
+		return QuizContent{}, err
+	}
+	return content, tx.Commit()
+}
+
 func (r *PostgresRepository) SaveQuizContent(ctx context.Context, id, userID int, input SaveQuizContent) (QuizContent, error) {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return QuizContent{}, err
 	}
 	defer tx.Rollback()
-	revision, err := lockQuiz(ctx, tx, id, userID)
-	if err != nil {
+	if err := lockQuizRevision(ctx, tx, id, userID, input.Revision); err != nil {
 		return QuizContent{}, err
-	}
-	if revision != input.Revision {
-		return QuizContent{}, ErrContentConflict
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE quizzes SET title=$1, visibility=COALESCE(NULLIF($2,''), visibility), updated_at=clock_timestamp(), revision=revision+1 WHERE id=$3`, input.Title, input.Visibility, id); err != nil {
 		return QuizContent{}, err

@@ -125,6 +125,11 @@ export const api = {
   quiz: (id: number, author = false, signal?: AbortSignal) =>
     request<QuizContent>(`/api/quizzes/${id}/${author ? 'author' : 'content'}`, { signal }),
   user: (id: number) => request<User>(`/api/users/${id}`, {}, false),
+  renameQuiz: (id: number, title: string, revision: number) =>
+    request<QuizContent>(`/api/quizzes/${id}/title`, {
+      method: 'PATCH',
+      body: json({ title, revision }),
+    }),
   saveQuiz: (id: number, content: SaveContent) =>
     request<QuizContent>(`/api/quizzes/${id}/content`, { method: 'PUT', body: json(content) }),
   deleteQuiz: (id: number) => request<void>(`/api/quizzes/${id}`, { method: 'DELETE' }),

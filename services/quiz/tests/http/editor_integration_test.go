@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -98,6 +99,15 @@ func TestEditorPostgresLifecycle(t *testing.T) {
 		json.Unmarshal(call("POST", "/auth/login", "", body, 200), &v)
 		return v.Token
 	}
+	countAnswers := func() int {
+		t.Helper()
+		var count int
+		if err := db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM answers`).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	seededAnswers := countAnswers()
 	owner, other := login("author"), login("other")
 	call("GET", "/api/me", owner, nil, 200)
 	call("GET", "/api/me", "", nil, 401)
@@ -131,6 +141,21 @@ func TestEditorPostgresLifecycle(t *testing.T) {
 	if len(saved.Questions) != 2 || saved.Questions[0].ID == 0 || saved.Questions[0].Answers[0].ID == 0 {
 		t.Fatal("missing persistent IDs")
 	}
+	rename := quiz.RenameQuizInput{Title: "  Новое название  ", Revision: saved.Revision}
+	call("PATCH", path+"/title", "", rename, 401)
+	call("PATCH", path+"/title", other, rename, 403)
+	call("PATCH", path+"/title", owner, quiz.RenameQuizInput{Title: "   ", Revision: saved.Revision}, 400)
+	call("PATCH", path+"/title", owner, quiz.RenameQuizInput{Title: strings.Repeat("Я", 51), Revision: saved.Revision}, 400)
+	call("PATCH", path+"/title", owner, map[string]any{"title": "Unexpected", "revision": saved.Revision, "questions": []any{}}, 400)
+	var renamed quiz.QuizContent
+	if err := json.Unmarshal(call("PATCH", path+"/title", owner, rename, 200), &renamed); err != nil {
+		t.Fatal(err)
+	}
+	if renamed.Title != strings.TrimSpace(rename.Title) || renamed.Revision != saved.Revision+1 || renamed.Visibility != saved.Visibility || !reflect.DeepEqual(renamed.Questions, saved.Questions) || !reflect.DeepEqual(renamed, read()) {
+		t.Fatal("rename changed content or returned stale state")
+	}
+	call("PATCH", path+"/title", owner, rename, 409)
+	saved = renamed
 	// Public endpoints must never expose author flags.
 	for _, suffix := range []string{"", "/content"} {
 		if bytes.Contains(call("GET", path+suffix, "", nil, 200), []byte("is_correct")) {
@@ -171,9 +196,16 @@ func TestEditorPostgresLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	statuses := make(chan int, 2)
-	for i := 0; i < 2; i++ {
+	renameBody, err := json.Marshal(quiz.RenameQuizInput{Title: "Concurrent rename", Revision: rolledBack.Revision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []struct {
+		method, path string
+		body         []byte
+	}{{"PUT", path + "/content", concurrentBody}, {"PATCH", path + "/title", renameBody}} {
 		go func() {
-			req := httptest.NewRequest("PUT", path+"/content", bytes.NewReader(concurrentBody))
+			req := httptest.NewRequest(target.method, target.path, bytes.NewReader(target.body))
 			req.Header.Set("Authorization", owner)
 			req.Header.Set("Content-Type", "application/json")
 			res := httptest.NewRecorder()
@@ -219,6 +251,20 @@ func TestEditorPostgresLifecycle(t *testing.T) {
 	input.Questions[0].ImageID = img.ID
 	call("PUT", path+"/content", owner, input, 200)
 	call("DELETE", "/api/images/"+img.ID, owner, nil, 409)
+	withImage := read()
+	rename = quiz.RenameQuizInput{Title: "Квиз с картинкой", Revision: withImage.Revision}
+	images.failSigning = true
+	call("PATCH", path+"/title", owner, rename, 503)
+	images.failSigning = false
+	if !reflect.DeepEqual(withImage, read()) {
+		t.Fatal("failed image signing committed a rename")
+	}
+	if err := json.Unmarshal(call("PATCH", path+"/title", owner, rename, 200), &renamed); err != nil {
+		t.Fatal(err)
+	}
+	if renamed.Questions[0].ImageURL != img.URL || !reflect.DeepEqual(renamed.Questions, withImage.Questions) {
+		t.Fatal("renamed quiz lost image URL")
+	}
 	req := httptest.NewRequest(http.MethodGet, "/api/images/"+img.ID, nil)
 	res := httptest.NewRecorder()
 	router.ServeHTTP(res, req)
@@ -281,22 +327,26 @@ func TestEditorPostgresLifecycle(t *testing.T) {
 	call("GET", "/api/me/quizzes", owner, nil, 200)
 	call("DELETE", path, owner, nil, 204)
 	call("GET", path+"/content", "", nil, 404)
-	var total int
-	db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM answers`).Scan(&total)
-	if total != 0 {
+	if countAnswers() != seededAnswers {
 		t.Fatal("orphan answers")
 	}
 }
 
 // The HTTP/DB lifecycle test keeps storage in memory; SDK wire behavior is
 // covered separately by internal/store/s3 tests.
-type testImageStore struct{ objects map[string][]byte }
+type testImageStore struct {
+	objects     map[string][]byte
+	failSigning bool
+}
 
 func (s *testImageStore) Put(_ context.Context, id, _ string, data []byte) error {
 	s.objects[id] = bytes.Clone(data)
 	return nil
 }
 func (s *testImageStore) URL(_ context.Context, id string) (string, error) {
+	if s.failSigning {
+		return "", fmt.Errorf("signing unavailable")
+	}
 	return "https://storage.example.test/bucket/images/" + id + "?signature=test", nil
 }
 func (s *testImageStore) Delete(_ context.Context, id string) error {

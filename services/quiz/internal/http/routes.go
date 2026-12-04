@@ -50,6 +50,7 @@ func NewQuizRouterWithReadiness(
 	router.Handle("GET /api/me/quizzes", authenticated(service, editor.MyQuizzes))
 	router.Handle("GET /api/quizzes/{id}/content", optionallyAuthenticated(service, editor.GetContent))
 	router.Handle("GET /api/quizzes/{id}/author", authenticated(service, editor.GetAuthorContent))
+	router.Handle("PATCH /api/quizzes/{id}/title", authenticated(service, editor.RenameQuiz))
 	router.Handle("PUT /api/quizzes/{id}/content", authenticated(service, editor.SaveContent))
 	router.Handle("DELETE /api/quizzes/{id}", authenticated(service, editor.DeleteQuiz))
 	router.Handle("POST /api/images", authenticated(service, editor.UploadImage))

@@ -128,7 +128,15 @@ export function EditorWorkspace({ content }: { content: QuizContent }) {
   );
   const current = state.questions[index];
   const mutation = useMutation({
-    mutationFn: () => api.saveQuiz(content.id, payload(state)),
+    mutationFn: () => {
+      const input = payload(state);
+      // Compare with the last saved draft, including edits recovered from sessionStorage.
+      const withSavedTitle = { ...input, title: content.title.trim() };
+      if (input.title !== withSavedTitle.title && JSON.stringify(withSavedTitle) === baseline) {
+        return api.renameQuiz(content.id, input.title, input.revision);
+      }
+      return api.saveQuiz(content.id, input);
+    },
     onError: (error) => {
       if (error instanceof ApiError && error.status === 409)
         void client.invalidateQueries({ queryKey: keys.author(user!.id, content.id) });
@@ -211,7 +219,7 @@ export function EditorWorkspace({ content }: { content: QuizContent }) {
     setSidebarOpen(false);
   }
   function save() {
-    if (busy) return;
+    if (busy || conflict) return;
     const issue = validateDraft(state);
     if (issue) {
       setError(issue.message);
