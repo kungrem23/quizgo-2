@@ -4,6 +4,7 @@ WORKDIR /src
 
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
+COPY internal/httpmetrics/ ./internal/httpmetrics/
 COPY gen/ ./gen/
 COPY services/quiz/cmd/ ./services/quiz/cmd/
 COPY services/quiz/internal/ ./services/quiz/internal/

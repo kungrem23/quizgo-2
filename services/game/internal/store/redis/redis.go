@@ -87,6 +87,7 @@ func (s *Store) Ping(ctx context.Context) error {
 	if s == nil || s.client == nil {
 		return errors.New("redis store is not configured")
 	}
+	defer s.metrics.ObserveRedisOperation("ping", time.Now())
 	err := s.client.Ping(ctx).Err()
 	s.observeRedisError(ctx, "ping", err)
 	return err
@@ -111,6 +112,7 @@ func (s *Store) Save(ctx context.Context, value game.Game, ttl time.Duration) er
 	if err != nil {
 		return fmt.Errorf("marshal quiz: %w", err)
 	}
+	defer s.metrics.ObserveRedisOperation("save", time.Now())
 	result, err := saveGame.Run(ctx, s.client,
 		[]string{gameKey(value.ID), codeKey(value.Code)}, payload, strconv.FormatInt(ttl.Milliseconds(), 10), value.ID, quiz,
 	).Int()
@@ -144,6 +146,7 @@ func (s *Store) update(ctx context.Context, value game.Game, ttl time.Duration, 
 		args[3], args[4] = lease.Owner.LeaseID, strconv.FormatUint(lease.Owner.Fence, 10)
 		operation = "update_owned"
 	}
+	defer s.metrics.ObserveRedisOperation(operation, time.Now())
 	result, err := updateGame.Run(ctx, s.client, keys, args...).Int()
 	if err == nil && result == -2 {
 		quiz, marshalErr := json.Marshal(value.Quiz)
@@ -167,6 +170,7 @@ func (s *Store) update(ctx context.Context, value game.Game, ttl time.Duration, 
 }
 
 func (s *Store) GetByID(ctx context.Context, id string) (game.Game, error) {
+	defer s.metrics.ObserveRedisOperation("get_by_id", time.Now())
 	parts, err := readGame.Run(ctx, s.client, []string{gameKey(id)}).StringSlice()
 	if err != nil {
 		if errors.Is(err, redis.Nil) {
@@ -187,6 +191,7 @@ func (s *Store) GetByID(ctx context.Context, id string) (game.Game, error) {
 }
 
 func (s *Store) GameIDByCode(ctx context.Context, code string) (string, error) {
+	defer s.metrics.ObserveRedisOperation("get_by_code", time.Now())
 	id, err := s.client.Get(ctx, codeKey(code)).Result()
 	if errors.Is(err, redis.Nil) {
 		return "", game.ErrGameNotFound

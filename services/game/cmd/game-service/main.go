@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kungrem23/quizgo/internal/httpmetrics"
 	"github.com/kungrem23/quizgo/services/game/internal/application"
 	"github.com/kungrem23/quizgo/services/game/internal/client/quizgrpc"
 	"github.com/kungrem23/quizgo/services/game/internal/config"
@@ -18,6 +19,7 @@ import (
 	redisstore "github.com/kungrem23/quizgo/services/game/internal/store/redis"
 	httptransport "github.com/kungrem23/quizgo/services/game/internal/transport/http"
 	websockettransport "github.com/kungrem23/quizgo/services/game/internal/transport/ws"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/health/grpc_health_v1"
 )
 
@@ -35,10 +37,11 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("load configuration: %w", err)
 	}
+	registry, metrics := observability.NewRegistry()
 	quizConnection, err := quizgrpc.Dial(settings.Quiz.Address, quizgrpc.TLSConfig{
 		CAFile: settings.Quiz.CAFile, CertFile: settings.Quiz.CertFile,
 		KeyFile: settings.Quiz.KeyFile, ServerName: settings.Quiz.ServerName,
-	})
+	}, grpc.WithChainUnaryInterceptor(quizgrpc.ClientMetrics(registry)))
 	if err != nil {
 		return err
 	}
@@ -47,12 +50,12 @@ func run(logger *slog.Logger) error {
 		logger.Warn("quiz_grpc_plaintext", "component", "quiz_grpc", "address", settings.Quiz.Address)
 	}
 
-	registry, metrics := observability.NewRegistry()
 	games := redisstore.New(redisstore.Config{
 		Address: settings.Redis.Address, Password: settings.Redis.Password, DB: settings.Redis.DB,
 		Logger: logger, Metrics: metrics,
 	})
 	defer games.Close()
+	games.RegisterPoolMetrics(registry)
 	gameService := application.New(quizgrpc.New(quizConnection, settings.Quiz.ServiceToken), games, settings.GameTTL)
 	hub := application.NewDistributedHub(games, games, settings.GameTTL, application.OwnershipOptions{
 		InstanceID: settings.Ownership.InstanceID, InternalURL: settings.Ownership.InternalURL,
@@ -90,7 +93,7 @@ func run(logger *slog.Logger) error {
 		})},
 	)
 	server := &http.Server{
-		Addr: ":" + settings.HTTPPort, Handler: router,
+		Addr: ":" + settings.HTTPPort, Handler: httpmetrics.Wrap(registry, "quizgo_game", router),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
 		WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second,
 	}

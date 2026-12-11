@@ -69,19 +69,20 @@ func (g *commandGuard) success() {
 	g.violations = 0
 }
 
-func readClientMessage(ctx context.Context, connection *websocket.Conn) (ClientMessage, error) {
+func readClientMessage(ctx context.Context, connection *websocket.Conn) (ClientMessage, time.Time, error) {
 	_, raw, err := connection.Read(ctx)
 	if err != nil {
-		return ClientMessage{}, err
+		return ClientMessage{}, time.Time{}, err
 	}
+	receivedAt := time.Now()
 	var message ClientMessage
 	if err := json.Unmarshal(raw, &message); err != nil {
-		return ClientMessage{}, errors.Join(errInvalidPayload, err)
+		return ClientMessage{}, receivedAt, errors.Join(errInvalidPayload, err)
 	}
 	if message.Type == "" || len(message.Type) > maxMessageTypeLength || len(message.RequestID) > maxRequestIDLength {
-		return message, errInvalidPayload
+		return message, receivedAt, errInvalidPayload
 	}
-	return message, nil
+	return message, receivedAt, nil
 }
 
 func validateEmptyPayload(raw json.RawMessage) error {

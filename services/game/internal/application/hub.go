@@ -37,6 +37,7 @@ type CommandResult struct {
 }
 
 type OutboundEvent struct {
+	QueuedAt time.Time `json:"-"`
 	Type     string
 	Sequence uint64
 	Payload  any
@@ -432,6 +433,8 @@ type room struct {
 }
 
 type roomRequest struct {
+	queuedAt       time.Time
+	deadline       time.Time
 	kind           string
 	session        *Session
 	participantID  string
@@ -453,12 +456,19 @@ type roomResponse struct {
 }
 
 func sendRoomRequest(ctx context.Context, room *room, request roomRequest) error {
+	if room.metrics != nil {
+		request.queuedAt = time.Now()
+		request.deadline, _ = ctx.Deadline()
+	}
 	select {
 	case room.requests <- request:
 		return nil
 	case <-room.done:
 		return game.ErrGameNotFound
 	case <-ctx.Done():
+		if room.metrics != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			room.metrics.ActorQueueDeadline()
+		}
 		return ctx.Err()
 	}
 }
@@ -562,6 +572,13 @@ func (r *room) run() {
 
 		select {
 		case request := <-r.requests:
+			if !request.queuedAt.IsZero() {
+				now := time.Now()
+				r.metrics.ActorQueueWait(now.Sub(request.queuedAt))
+				if !request.deadline.IsZero() && !now.Before(request.deadline) {
+					r.metrics.ActorQueueDeadline()
+				}
+			}
 			if !r.ownsLease(time.Now()) {
 				r.respond(request, roomResponse{err: ErrLeaseLost})
 				stopReason = "lease_deadline_reached"
@@ -670,6 +687,9 @@ func resetTimer(timer *time.Timer, delay time.Duration) {
 }
 
 func (r *room) handle(request roomRequest) {
+	if r.metrics != nil {
+		defer r.metrics.ActorRequestCompleted(time.Now())
+	}
 	switch request.kind {
 	case "join":
 		r.join(request)
@@ -1033,9 +1053,16 @@ func (r *room) broadcast(event OutboundEvent) {
 }
 
 func (r *room) send(session *Session, event OutboundEvent) {
+	if r.metrics != nil {
+		event.QueuedAt = time.Now()
+		r.metrics.OutboundFill(len(session.events), cap(session.events))
+	}
 	select {
 	case session.events <- event:
 	default:
+		if r.metrics != nil {
+			r.metrics.OutboundOverflow()
+		}
 		r.removeSubscriber(session.ID)
 	}
 }

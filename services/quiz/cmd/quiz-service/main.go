@@ -13,6 +13,7 @@ import (
 	"time"
 
 	quizv1 "github.com/kungrem23/quizgo/gen/quiz/v1"
+	"github.com/kungrem23/quizgo/internal/httpmetrics"
 	"github.com/kungrem23/quizgo/services/quiz/internal/authn"
 	"github.com/kungrem23/quizgo/services/quiz/internal/config"
 	"github.com/kungrem23/quizgo/services/quiz/internal/domain"
@@ -22,6 +23,9 @@ import (
 	"github.com/kungrem23/quizgo/services/quiz/internal/http/middleware"
 	"github.com/kungrem23/quizgo/services/quiz/internal/platform/postgres"
 	imagestore "github.com/kungrem23/quizgo/services/quiz/internal/s3"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
@@ -58,8 +62,12 @@ func run() error {
 	} else {
 		log.Print("S3_BUCKET is unset: image uploads are unavailable")
 	}
+	registry := prometheus.NewRegistry()
+	connectErrors := prometheus.NewCounter(prometheus.CounterOpts{Name: "quizgo_quiz_postgres_connect_errors_total", Help: "Failed attempts to open PostgreSQL connections."})
+	registry.MustRegister(connectErrors)
 	db, err := postgres.NewDBConnection(postgres.Config{
-		Host: settings.Postgres.Host, Port: settings.Postgres.Port, User: settings.Postgres.User,
+		OnConnectError: connectErrors.Inc,
+		Host:           settings.Postgres.Host, Port: settings.Postgres.Port, User: settings.Postgres.User,
 		Password: settings.Postgres.Password, Database: settings.Postgres.Database, SSLMode: settings.Postgres.SSLMode,
 	}, images)
 	if err != nil {
@@ -78,7 +86,12 @@ func run() error {
 			return err
 		}
 	}
-	router = middleware.RequestLogger(router, log.Default())
+	registry.MustRegister(collectors.NewDBStatsCollector(db, "postgres"), collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	router = httpmetrics.Wrap(registry, "quizgo_quiz", router)
+	endpoints := http.NewServeMux()
+	endpoints.Handle("GET /metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{EnableOpenMetrics: true}))
+	endpoints.Handle("/", router)
+	router = middleware.RequestLogger(endpoints, log.Default())
 	httpServer := &http.Server{
 		Addr:              ":" + settings.HTTPPort,
 		Handler:           router,

@@ -18,6 +18,7 @@ func TestRedisErrorsAreReported(t *testing.T) {
 	metrics := observability.NewMetrics(registry)
 	store := redisstore.New(redisstore.Config{Address: "127.0.0.1:1", Metrics: metrics})
 	defer store.Close()
+	store.RegisterPoolMetrics(registry)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	if err := store.Ping(ctx); err == nil {
@@ -26,7 +27,13 @@ func TestRedisErrorsAreReported(t *testing.T) {
 
 	response := httptest.NewRecorder()
 	observability.Handler(registry).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/metrics", nil))
-	if body := response.Body.String(); !strings.Contains(body, `quizgo_game_redis_errors_total{operation="ping"} 1`) {
-		t.Fatalf("Redis error metric is missing:\n%s", body)
+	for _, want := range []string{
+		`quizgo_game_redis_errors_total{operation="ping"} 1`,
+		`quizgo_game_redis_operation_duration_seconds_count{operation="ping"} 1`,
+		"quizgo_game_redis_pool_connections_in_use 0",
+	} {
+		if !strings.Contains(response.Body.String(), want) {
+			t.Errorf("missing %s", want)
+		}
 	}
 }

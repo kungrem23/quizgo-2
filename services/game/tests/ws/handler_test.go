@@ -508,6 +508,11 @@ func TestWebSocketCommandAndReconnectMetrics(t *testing.T) {
 	writeClientMessage(t, ctx, connection, "answer", "answer-before-start", map[string]any{"answer_id": 1})
 	waitForError(t, ctx, connection, "answer-before-start", "invalid_phase")
 
+	if err := connection.Write(ctx, websocket.MessageText, []byte("{")); err != nil {
+		t.Fatal(err)
+	}
+	waitForError(t, ctx, connection, "", "invalid_payload")
+
 	reconnected, _, err := websocket.Dial(ctx, wsURL, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -526,6 +531,9 @@ func TestWebSocketCommandAndReconnectMetrics(t *testing.T) {
 		`quizgo_game_websocket_commands_total{command="answer",role="player"} 1`,
 		`quizgo_game_websocket_command_errors_total{code="invalid_phase",command="answer",role="player"} 1`,
 		`quizgo_game_websocket_command_duration_seconds_count{command="answer",role="player"} 1`,
+		`quizgo_game_websocket_commands_total{command="unknown",role="player"} 1`,
+		`quizgo_game_websocket_command_errors_total{code="invalid_payload",command="unknown",role="player"} 1`,
+		`quizgo_game_websocket_command_duration_seconds_count{command="unknown",role="player"} 1`,
 		`quizgo_game_websocket_reconnects_total{role="player"} 1`,
 	} {
 		if !strings.Contains(body, expected) {

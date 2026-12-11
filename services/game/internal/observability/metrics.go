@@ -6,12 +6,20 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 const metricNamespace = "quizgo_game"
 
 type Metrics struct {
+	redisDuration      *prometheus.HistogramVec
+	actorQueueWait     prometheus.Histogram
+	actorBusy          prometheus.Counter
+	actorQueueTimeouts prometheus.Counter
+	outboundFill       prometheus.Histogram
+	outboundWait       prometheus.Histogram
+	outboundOverflows  prometheus.Counter
 	roomsActive        prometheus.Gauge
 	actorsActive       prometheus.Gauge
 	wsActive           prometheus.Gauge
@@ -31,7 +39,37 @@ func NewRegistry() (*prometheus.Registry, *Metrics) {
 }
 
 func NewMetrics(registerer prometheus.Registerer) *Metrics {
+	factory := promauto.With(registerer)
 	metrics := &Metrics{
+		redisDuration: factory.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: metricNamespace, Name: "redis_operation_duration_seconds",
+			Help: "Client-side duration of logical Redis store operations.",
+		}, []string{"operation"}),
+		actorQueueWait: factory.NewHistogram(prometheus.HistogramOpts{
+			Namespace: metricNamespace, Name: "actor_queue_wait_seconds",
+			Help: "Time from request submission to dequeue, including waiting for a mailbox slot.",
+		}),
+		actorBusy: factory.NewCounter(prometheus.CounterOpts{
+			Namespace: metricNamespace, Name: "actor_request_busy_seconds_total",
+			Help: "Cumulative actor time spent handling room requests.",
+		}),
+		actorQueueTimeouts: factory.NewCounter(prometheus.CounterOpts{
+			Namespace: metricNamespace, Name: "actor_queue_deadlines_total",
+			Help: "Room requests that exceeded their deadline before processing.",
+		}),
+		outboundFill: factory.NewHistogram(prometheus.HistogramOpts{
+			Namespace: metricNamespace, Name: "websocket_outbound_buffer_fill_ratio",
+			Help:    "Fraction of occupied event buffer slots sampled before each send attempt.",
+			Buckets: []float64{0, .25, .5, .75, .9, 1},
+		}),
+		outboundWait: factory.NewHistogram(prometheus.HistogramOpts{
+			Namespace: metricNamespace, Name: "websocket_outbound_queue_wait_seconds",
+			Help: "Time from queuing an event to its dequeue by the WebSocket writer.",
+		}),
+		outboundOverflows: factory.NewCounter(prometheus.CounterOpts{
+			Namespace: metricNamespace, Name: "websocket_outbound_overflows_total",
+			Help: "Subscribers removed because their outbound buffer was full.",
+		}),
 		roomsActive: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: metricNamespace, Name: "rooms_active", Help: "Number of room actors currently loaded by this replica.",
 		}),
@@ -174,7 +212,7 @@ func normalizeRole(value string) string {
 
 func normalizeErrorCode(value string) string {
 	switch value {
-	case "unauthorized", "game_not_found", "nickname_taken", "invalid_payload", "unknown_message_type",
+	case "deadline_exceeded", "unauthorized", "game_not_found", "nickname_taken", "invalid_payload", "unknown_message_type",
 		"rate_limited", "room_owner_changed", "room_not_local", "invalid_phase", "already_answered", "question_closed":
 		return value
 	default:
@@ -200,3 +238,22 @@ func normalizeRecoveryReason(value string) string {
 		return "unknown"
 	}
 }
+
+func (m *Metrics) ObserveRedisOperation(operation string, start time.Time) {
+	if m != nil {
+		m.redisDuration.WithLabelValues(normalizeRedisOperation(operation)).Observe(time.Since(start).Seconds())
+	}
+}
+
+func (m *Metrics) ActorQueueWait(wait time.Duration) { m.actorQueueWait.Observe(wait.Seconds()) }
+func (m *Metrics) ActorRequestCompleted(start time.Time) {
+	m.actorBusy.Add(time.Since(start).Seconds())
+}
+func (m *Metrics) ActorQueueDeadline() { m.actorQueueTimeouts.Inc() }
+func (m *Metrics) OutboundFill(used, capacity int) {
+	m.outboundFill.Observe(float64(used) / float64(capacity))
+}
+func (m *Metrics) OutboundDequeued(start time.Time) {
+	m.outboundWait.Observe(time.Since(start).Seconds())
+}
+func (m *Metrics) OutboundOverflow() { m.outboundOverflows.Inc() }

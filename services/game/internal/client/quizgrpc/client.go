@@ -35,12 +35,13 @@ func New(connection grpc.ClientConnInterface, serviceToken string) *Client {
 	return &Client{rpc: quizv1.NewQuizCatalogServiceClient(connection), serviceToken: serviceToken}
 }
 
-func Dial(address string, tlsSettings TLSConfig) (*grpc.ClientConn, error) {
+func Dial(address string, tlsSettings TLSConfig, options ...grpc.DialOption) (*grpc.ClientConn, error) {
 	credentialsOption, err := transportCredentials(tlsSettings)
 	if err != nil {
 		return nil, err
 	}
-	connection, err := grpc.NewClient(address, grpc.WithTransportCredentials(credentialsOption))
+	options = append(options, grpc.WithTransportCredentials(credentialsOption))
+	connection, err := grpc.NewClient(address, options...)
 	if err != nil {
 		return nil, fmt.Errorf("create quiz gRPC client: %w", err)
 	}

@@ -15,6 +15,38 @@ Frontend quiz-сервиса использует React, TypeScript, Vite, Tailw
 и TanStack Query. Квизы хранятся в PostgreSQL, изображения — в S3, игровые снимки —
 в Redis.
 
+## Метрики RED и USE
+
+Каждая реплика экспортирует текущие значения через `GET /metrics`. В сети Docker Compose адреса для опроса — `game:8081` и `quiz:8080`. Для проверки работающего стека:
+
+```sh
+docker compose exec -T game wget -qO- http://127.0.0.1:8081/metrics
+docker compose exec -T quiz wget -qO- http://127.0.0.1:8080/metrics
+```
+
+| Сигнал | Семейства метрик |
+| --- | --- |
+| HTTP обоих сервисов | `quizgo_{game,quiz}_http_requests_total` по шаблону маршрута, методу и статусу, `http_request_duration_seconds` с тем же префиксом. Неизвестные маршруты объединены в `unmatched`. |
+| gRPC из game в quiz | `quizgo_game_grpc_client_duration_seconds` по RPC-методу и коду. Частота вызовов и ошибок вычисляется по серии `_count`. |
+| Redis | `quizgo_game_redis_operation_duration_seconds` по операции хранилища и `quizgo_game_redis_errors_total`. Частота операций вычисляется по `_count`. |
+| WebSocket | `quizgo_game_websocket_commands_total`, `websocket_command_errors_total` и `websocket_command_duration_seconds` с префиксом `quizgo_game_`. Учёт начинается после чтения полного сообщения авторизованного клиента и включает ошибки формата и ограничения частоты. |
+| Акторы комнат | `quizgo_game_actor_request_busy_seconds_total` измеряет время обработки запросов. `actor_queue_wait_seconds` включает ожидание места в очереди и ожидание обработки. `actor_queue_deadlines_total` считает истёкшие сроки при постановке и получении запроса. У всех трёх метрик префикс `quizgo_game_`. |
+| Исходящие буферы WebSocket | Семейства `quizgo_game_websocket_outbound_*` показывают заполнение перед попыткой отправки, время до чтения события обработчиком WebSocket и отключения при переполнении. |
+| Пулы соединений | `quizgo_game_redis_pool_*` показывает занятые соединения, размер пула, ожидания, таймауты и ошибки подключения. Для PostgreSQL доступны `go_sql_*` из `database/sql` и `quizgo_quiz_postgres_connect_errors_total`. При неограниченном пуле `go_sql_max_open_connections` равен нулю. |
+
+Доля ответов HTTP 5xx в quiz за пять минут:
+
+```promql
+sum(rate(quizgo_quiz_http_requests_total{status=~"5.."}[5m]))
+/ sum(rate(quizgo_quiz_http_requests_total[5m]))
+```
+
+95-й перцентиль ожидания запроса в очереди актора, в секундах:
+
+```promql
+histogram_quantile(0.95, sum by (le) (rate(quizgo_game_actor_queue_wait_seconds_bucket[5m])))
+```
+
 ## Запуск через Docker
 
 Требуется запущенный Docker с Compose v2. При первой настройке скопируйте

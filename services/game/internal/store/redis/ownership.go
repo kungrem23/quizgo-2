@@ -53,6 +53,7 @@ return redis.call('DEL', KEYS[1])
 `)
 
 func (s *Store) AcquireRoom(ctx context.Context, gameID string, candidate application.RoomOwner, leaseTTL, metadataTTL time.Duration) (application.RoomLease, bool, error) {
+	defer s.metrics.ObserveRedisOperation("acquire_room", time.Now())
 	result, err := acquireRoom.Run(ctx, s.client,
 		[]string{ownerKey(gameID), fenceKey(gameID), gameKey(gameID)},
 		candidate.InstanceID, candidate.InternalURL, candidate.LeaseID,
@@ -84,6 +85,7 @@ func (s *Store) AcquireRoom(ctx context.Context, gameID string, candidate applic
 }
 
 func (s *Store) LookupRoomOwner(ctx context.Context, gameID string) (application.RoomOwner, time.Duration, error) {
+	defer s.metrics.ObserveRedisOperation("lookup_room_owner", time.Now())
 	result, err := lookupRoomOwner.Run(ctx, s.client, []string{ownerKey(gameID)}).Slice()
 	if err != nil {
 		s.observeRedisError(ctx, "lookup_room_owner", err, "game_id", gameID)
@@ -110,6 +112,7 @@ func (s *Store) LookupRoomOwner(ctx context.Context, gameID string) (application
 }
 
 func (s *Store) RenewRoom(ctx context.Context, lease application.RoomLease, leaseTTL, metadataTTL time.Duration) (bool, error) {
+	defer s.metrics.ObserveRedisOperation("renew_room", time.Now())
 	result, err := renewRoom.Run(ctx, s.client,
 		[]string{ownerKey(lease.GameID), fenceKey(lease.GameID), gameKey(lease.GameID)},
 		lease.Owner.LeaseID, strconv.FormatUint(lease.Owner.Fence, 10),
@@ -120,6 +123,7 @@ func (s *Store) RenewRoom(ctx context.Context, lease application.RoomLease, leas
 }
 
 func (s *Store) ReleaseRoom(ctx context.Context, lease application.RoomLease) error {
+	defer s.metrics.ObserveRedisOperation("release_room", time.Now())
 	_, err := releaseRoom.Run(ctx, s.client, []string{ownerKey(lease.GameID)},
 		lease.Owner.LeaseID, strconv.FormatUint(lease.Owner.Fence, 10),
 	).Int()

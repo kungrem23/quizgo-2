@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"embed"
 	"fmt"
 	"io/fs"
@@ -10,20 +11,20 @@ import (
 	"net/url"
 	"time"
 
-	// "github.com/google/uuid"
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 )
 
 //go:embed migrations/*.sql
 var migrationFiles embed.FS
 
 type Config struct {
-	Host     string
-	Port     string
-	User     string
-	Password string
-	Database string
-	SSLMode  string
+	Host           string
+	Port           string
+	User           string
+	Password       string
+	Database       string
+	SSLMode        string
+	OnConnectError func()
 }
 
 // ConnectionString builds a PostgreSQL DSN without losing special characters.
@@ -41,10 +42,11 @@ func ConnectionString(config Config) string {
 }
 
 func ConnectPG(config Config) (*sql.DB, error) {
-	db, err := sql.Open("postgres", ConnectionString(config))
+	connector, err := pq.NewConnector(ConnectionString(config))
 	if err != nil {
 		return nil, fmt.Errorf("open PostgreSQL: %w", err)
 	}
+	db := sql.OpenDB(observedConnector{connector, config.OnConnectError})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := db.PingContext(ctx); err != nil {
@@ -90,4 +92,17 @@ func NewDBConnection(config Config, images ...ImageUploader) (*sql.DB, error) {
 		return nil, err
 	}
 	return db, nil
+}
+
+type observedConnector struct {
+	driver.Connector
+	onError func()
+}
+
+func (c observedConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.Connector.Connect(ctx)
+	if err != nil && c.onError != nil {
+		c.onError()
+	}
+	return conn, err
 }

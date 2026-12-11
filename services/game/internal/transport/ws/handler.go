@@ -208,6 +208,9 @@ func (h *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 					stop()
 					return
 				}
+				if h.metrics != nil && !event.QueuedAt.IsZero() {
+					h.metrics.OutboundDequeued(event.QueuedAt)
+				}
 				if err := h.writeMessage(ctx, connection, ServerMessage{Type: event.Type, Sequence: event.Sequence, Payload: event.Payload}); err != nil {
 					stop()
 					return
@@ -236,34 +239,22 @@ func (h *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 
 	guard := newCommandGuard(session.Role, h)
 	for {
-		message, err := readClientMessage(ctx, connection)
-		if err != nil {
-			if !isClientViolation(err) {
-				return
+		message, startedAt, err := readClientMessage(ctx, connection)
+		if err != nil && !isClientViolation(err) {
+			return
+		}
+		h.metrics.WebSocketCommand(message.Type, string(session.Role))
+		var result application.CommandResult
+		if err == nil {
+			if guard.allow(time.Now()) {
+				commandCtx, commandCancel := context.WithTimeout(ctx, h.commandTimeout)
+				result, err = h.dispatch(commandCtx, session, message)
+				commandCancel()
+			} else {
+				err = errRateLimited
 			}
-			h.observeCommandError(ctx, connectionLogger, session, message, err)
-			if h.rejectClientMessage(ctx, connection, guard, message.RequestID, err) {
-				return
-			}
-			continue
 		}
-		if h.metrics != nil {
-			h.metrics.WebSocketCommand(message.Type, string(session.Role))
-		}
-		if !guard.allow(time.Now()) {
-			h.observeCommandError(ctx, connectionLogger, session, message, errRateLimited)
-			if h.rejectClientMessage(ctx, connection, guard, message.RequestID, errRateLimited) {
-				return
-			}
-			continue
-		}
-		startedAt := time.Now()
-		commandCtx, commandCancel := context.WithTimeout(ctx, h.commandTimeout)
-		result, err := h.dispatch(commandCtx, session, message)
-		commandCancel()
-		if h.metrics != nil {
-			h.metrics.ObserveWebSocketCommand(message.Type, string(session.Role), time.Since(startedAt))
-		}
+		h.metrics.ObserveWebSocketCommand(message.Type, string(session.Role), time.Since(startedAt))
 		if err != nil {
 			h.observeCommandError(ctx, connectionLogger, session, message, err)
 			if h.rejectClientMessage(ctx, connection, guard, message.RequestID, err) {
@@ -291,7 +282,7 @@ func (h *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 func (h *Handler) handshake(ctx context.Context, connection *websocket.Conn) (*application.Session, error) {
 	readCtx, cancel := context.WithTimeout(ctx, h.handshakeTimeout)
 	defer cancel()
-	message, err := readClientMessage(readCtx, connection)
+	message, _, err := readClientMessage(readCtx, connection)
 	if err != nil {
 		if isClientViolation(err) {
 			return nil, err
@@ -443,7 +434,11 @@ func (h *Handler) observeCommandError(ctx context.Context, logger *slog.Logger, 
 		role = string(session.Role)
 	}
 	if h.metrics != nil {
-		h.metrics.WebSocketCommandError(message.Type, role, code)
+		metricCode := code
+		if errors.Is(err, context.DeadlineExceeded) {
+			metricCode = "deadline_exceeded"
+		}
+		h.metrics.WebSocketCommandError(message.Type, role, metricCode)
 	}
 	if logger != nil {
 		level := slog.LevelWarn

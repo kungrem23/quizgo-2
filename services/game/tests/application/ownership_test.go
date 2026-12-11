@@ -229,7 +229,8 @@ func TestDistributedHubReportsActorAndTakeoverMetrics(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForEvent(t, hostA.Events, "state", time.Second)
-	assertMetricContains(t, registry, "quizgo_game_rooms_active 1", "quizgo_game_actors_active 1")
+	assertMetricContains(t, registry, "quizgo_game_rooms_active 1", "quizgo_game_actors_active 1",
+		"quizgo_game_actor_queue_wait_seconds_count 1", "quizgo_game_websocket_outbound_buffer_fill_ratio_count 1")
 	hubA.Close()
 	assertMetricContains(t, registry, "quizgo_game_rooms_active 0", "quizgo_game_actors_active 0")
 
